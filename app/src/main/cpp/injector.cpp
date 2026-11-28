@@ -1,7 +1,3 @@
-// language: C++, file: injector.cpp, target: Android ARM64, NDK clang via CMake
-// *вызывается из Kotlin через JNI. делает ptrace-инъекцию libcheat.so в целевой PID.*
-// *OFF_DLOPEN и OFF_MMAP нужно пересчитать под версию Android целевого устройства через readelf.*
-
 #include <jni.h>
 #include <string>
 #include <cstdio>
@@ -19,8 +15,6 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-// Android 13 ARM64 libc.so offsets. Пересчитать для своей версии:
-// readelf -s /apex/com.android.runtime/lib64/bionic/libc.so | grep -E "dlopen|mmap"
 #define OFF_DLOPEN  0x000C2A10
 #define OFF_MMAP    0x000E5B00
 
@@ -101,7 +95,7 @@ static int ptrace_call(pid_t pid, uint64_t func_addr, uint64_t *params, int para
         regs->regs[i] = params[i];
     }
     regs->pc = func_addr;
-    regs->regs[30] = 0; // LR = 0, поймаем SIGSEGV
+    regs->regs[30] = 0;
 
     if (ptrace_setregs(pid, regs) < 0) return -1;
     if (ptrace(PTRACE_CONT, pid, nullptr, nullptr) < 0) return -1;
@@ -109,7 +103,6 @@ static int ptrace_call(pid_t pid, uint64_t func_addr, uint64_t *params, int para
     int status;
     waitpid(pid, &status, WUNTRACED);
 
-    // Если упали в SIGSEGV — это нормально, мы сами поставили LR=0
     if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSEGV) {
         ptrace(PTRACE_CONT, pid, nullptr, nullptr);
         waitpid(pid, &status, WUNTRACED);
@@ -122,57 +115,73 @@ static int ptrace_call(pid_t pid, uint64_t func_addr, uint64_t *params, int para
 static int do_inject(pid_t target_pid, const char *so_path) {
     if (ptrace_attach(target_pid) < 0) return -1;
 
-    struct pt_regs_64 old_regs, regs;
-    if (ptrace_getregs(target_pid, &old_regs) < 0) goto fail;
+    struct pt_regs_64 old_regs;
+    struct pt_regs_64 regs;
+
+    if (ptrace_getregs(target_pid, &old_regs) < 0) {
+        ptrace_detach(target_pid);
+        return -1;
+    }
     memcpy(&regs, &old_regs, sizeof(regs));
 
     uint64_t libc_base = get_module_base(target_pid, "libc.so");
     if (!libc_base) {
         LOGE("libc.so base not found");
-        goto fail;
+        ptrace_setregs(target_pid, &old_regs);
+        ptrace_detach(target_pid);
+        return -1;
     }
     LOGI("libc base: 0x%lx", (unsigned long)libc_base);
 
     uint64_t mmap_addr = libc_base + OFF_MMAP;
     uint64_t dlopen_addr = libc_base + OFF_DLOPEN;
 
-    // 1. mmap в целевом процессе для строки пути
     uint64_t mmap_params[6] = {
         0, 0x1000, PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS, (uint64_t)-1, 0
     };
-    if (ptrace_call(target_pid, mmap_addr, mmap_params, 6, &regs) < 0) goto fail;
+    if (ptrace_call(target_pid, mmap_addr, mmap_params, 6, &regs) < 0) {
+        ptrace_setregs(target_pid, &old_regs);
+        ptrace_detach(target_pid);
+        return -1;
+    }
+
     uint64_t remote_buf = regs.regs[0];
     if (remote_buf == (uint64_t)-1 || remote_buf == 0) {
         LOGE("remote mmap failed, ret=0x%lx", (unsigned long)remote_buf);
-        goto fail;
+        ptrace_setregs(target_pid, &old_regs);
+        ptrace_detach(target_pid);
+        return -1;
     }
     LOGI("remote mmap at 0x%lx", (unsigned long)remote_buf);
 
-    // 2. записываем путь к .so
     size_t path_len = strlen(so_path) + 1;
-    if (ptrace_write(target_pid, remote_buf, so_path, path_len) < 0) goto fail;
+    if (ptrace_write(target_pid, remote_buf, so_path, path_len) < 0) {
+        ptrace_setregs(target_pid, &old_regs);
+        ptrace_detach(target_pid);
+        return -1;
+    }
 
-    // 3. dlopen(remote_buf, RTLD_NOW=2)
     uint64_t dlopen_params[2] = { remote_buf, 2 };
-    if (ptrace_call(target_pid, dlopen_addr, dlopen_params, 2, &regs) < 0) goto fail;
+    if (ptrace_call(target_pid, dlopen_addr, dlopen_params, 2, &regs) < 0) {
+        ptrace_setregs(target_pid, &old_regs);
+        ptrace_detach(target_pid);
+        return -1;
+    }
+
     uint64_t handle = regs.regs[0];
     LOGI("dlopen handle: 0x%lx", (unsigned long)handle);
 
     if (handle == 0) {
-        LOGE("dlopen returned NULL — check SELinux and path");
-        goto fail;
+        LOGE("dlopen returned NULL");
+        ptrace_setregs(target_pid, &old_regs);
+        ptrace_detach(target_pid);
+        return -1;
     }
 
-    // 4. восстанавливаем регистры
     ptrace_setregs(target_pid, &old_regs);
     ptrace_detach(target_pid);
     return 0;
-
-fail:
-    ptrace_setregs(target_pid, &old_regs);
-    ptrace_detach(target_pid);
-    return -1;
 }
 
 extern "C"
