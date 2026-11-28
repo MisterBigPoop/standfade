@@ -17,13 +17,18 @@ jobs:
         java-version: '17'
         distribution: 'temurin'
 
-    - name: Grant execute permission for gradlew
-      run: chmod +x gradlew
+    - name: setup Gradle
+      uses: gradle/actions/setup-gradle@v3
 
-    - name: Build with Gradle
-      run: ./gradlew assembleDebug
+    - name: install NDK
+      run: |
+        echo "y" | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "ndk;25.2.9519653" "cmake;3.22.1"
+        echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/25.2.9519653" >> $GITHUB_ENV
 
-    - name: Upload APK
+    - name: build with Gradle
+      run: gradle assembleDebug
+
+    - name: upload APK
       uses: actions/upload-artifact@v4
       with:
         name: injector-apk
