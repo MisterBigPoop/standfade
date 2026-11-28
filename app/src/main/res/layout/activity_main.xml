@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="24dp"
+    android:gravity="center_horizontal"
+    android:background="#121212">
+
+    <EditText
+        android:id="@+id/et_pid"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="PID игры"
+        android:inputType="number"
+        android:textColor="#FFFFFF"
+        android:textColorHint="#888888"
+        android:layout_marginBottom="16dp" />
+
+    <Button
+        android:id="@+id/btn_inject"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Инжект"
+        android:layout_marginBottom="16dp" />
+
+    <TextView
+        android:id="@+id/tv_status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="статус"
+        android:textColor="#FFFFFF"
+        android:textSize="16sp" />
+
+</LinearLayout>
