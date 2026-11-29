@@ -1,5 +1,7 @@
+// language: C++, file: injector.cpp, target: Android ARM64 (bionic), NDK clang
+// *bionic не имеет PTRACE_GETREGS — используем PTRACE_GETREGSET + NT_PRSTATUS*
+
 #include <jni.h>
-#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -7,7 +9,8 @@
 #include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
-#include <dlfcn.h>
+#include <sys/uio.h>
+#include <linux/elf.h>
 #include <android/log.h>
 #include <cerrno>
 
@@ -15,10 +18,23 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
+// Android 13/14 ARM64 libc.so offsets. пересчитать под устройство:
+// readelf -s /apex/com.android.runtime/lib64/bionic/libc.so | grep -E " (dlopen|mmap)$"
 #define OFF_DLOPEN  0x000C2A10
 #define OFF_MMAP    0x000E5B00
 
-struct pt_regs_64 {
+// bionic may not export these constants; define if missing
+#ifndef PTRACE_GETREGSET
+#define PTRACE_GETREGSET 0x4204
+#endif
+#ifndef PTRACE_SETREGSET
+#define PTRACE_SETREGSET 0x4205
+#endif
+#ifndef NT_PRSTATUS
+#define NT_PRSTATUS 1
+#endif
+
+struct user_pt_regs_64 {
     uint64_t regs[31];
     uint64_t sp;
     uint64_t pc;
@@ -39,17 +55,23 @@ static void ptrace_detach(pid_t pid) {
     ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
 }
 
-static int ptrace_getregs(pid_t pid, struct pt_regs_64 *regs) {
-    if (ptrace(PTRACE_GETREGS, pid, nullptr, regs) < 0) {
-        LOGE("GETREGS failed: %s", strerror(errno));
+static int ptrace_getregs(pid_t pid, struct user_pt_regs_64 *regs) {
+    struct iovec iov;
+    iov.iov_base = regs;
+    iov.iov_len = sizeof(*regs);
+    if (ptrace(PTRACE_GETREGSET, pid, (void*)NT_PRSTATUS, &iov) < 0) {
+        LOGE("GETREGSET failed: %s", strerror(errno));
         return -1;
     }
     return 0;
 }
 
-static int ptrace_setregs(pid_t pid, const struct pt_regs_64 *regs) {
-    if (ptrace(PTRACE_SETREGS, pid, nullptr, (void*)regs) < 0) {
-        LOGE("SETREGS failed: %s", strerror(errno));
+static int ptrace_setregs(pid_t pid, const struct user_pt_regs_64 *regs) {
+    struct iovec iov;
+    iov.iov_base = (void*)regs;
+    iov.iov_len = sizeof(*regs);
+    if (ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &iov) < 0) {
+        LOGE("SETREGSET failed: %s", strerror(errno));
         return -1;
     }
     return 0;
@@ -60,8 +82,8 @@ static int ptrace_write(pid_t pid, uint64_t addr, const void *buf, size_t len) {
     long *dst = (long*)addr;
     size_t words = (len + sizeof(long) - 1) / sizeof(long);
     for (size_t i = 0; i < words; i++) {
-        if (ptrace(PTRACE_POKETEXT, pid, (void*)(dst + i), (void*)src[i]) < 0) {
-            LOGE("POKETEXT failed at word %zu: %s", i, strerror(errno));
+        if (ptrace(PTRACE_POKEDATA, pid, (void*)(dst + i), (void*)src[i]) < 0) {
+            LOGE("POKEDATA failed at word %zu: %s", i, strerror(errno));
             return -1;
         }
     }
@@ -90,12 +112,12 @@ static uint64_t get_module_base(pid_t pid, const char *module_name) {
     return base;
 }
 
-static int ptrace_call(pid_t pid, uint64_t func_addr, uint64_t *params, int param_count, struct pt_regs_64 *regs) {
+static int ptrace_call(pid_t pid, uint64_t func_addr, uint64_t *params, int param_count, struct user_pt_regs_64 *regs) {
     for (int i = 0; i < param_count && i < 8; i++) {
         regs->regs[i] = params[i];
     }
     regs->pc = func_addr;
-    regs->regs[30] = 0;
+    regs->regs[30] = 0; // LR=0 → поймаем SIGSEGV как точку возврата
 
     if (ptrace_setregs(pid, regs) < 0) return -1;
     if (ptrace(PTRACE_CONT, pid, nullptr, nullptr) < 0) return -1;
@@ -115,9 +137,7 @@ static int ptrace_call(pid_t pid, uint64_t func_addr, uint64_t *params, int para
 static int do_inject(pid_t target_pid, const char *so_path) {
     if (ptrace_attach(target_pid) < 0) return -1;
 
-    struct pt_regs_64 old_regs;
-    struct pt_regs_64 regs;
-
+    struct user_pt_regs_64 old_regs, regs;
     if (ptrace_getregs(target_pid, &old_regs) < 0) {
         ptrace_detach(target_pid);
         return -1;
@@ -187,7 +207,7 @@ static int do_inject(pid_t target_pid, const char *so_path) {
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_injector_app_MainActivity_nativeInject(
-        JNIEnv *env, jobject /* this */, jint pid, jstring so_path) {
+        JNIEnv *env, jobject, jint pid, jstring so_path) {
     const char *path = env->GetStringUTFChars(so_path, nullptr);
     if (!path) return -1;
 
