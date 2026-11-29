@@ -1,8 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project("injector_project")
+project("standfade_trainer")
 
-add_library(injector SHARED injector.cpp)
-target_link_libraries(injector log)
-
-add_library(cheat SHARED cheat.cpp)
-target_link_libraries(cheat log)
+add_library(trainer SHARED trainer.cpp)
+target_link_libraries(trainer log)
