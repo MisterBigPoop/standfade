@@ -23,7 +23,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         init { System.loadLibrary("trainer") }
-        private const val GAME_PACKAGE = "com.axlebolt.standoff2"
+        private const val GAME_PACKAGE = "com.b3bl1.standfade"
         private const val MODULE_NAME = "libil2cpp.so"
     }
 
