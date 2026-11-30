@@ -11,8 +11,8 @@ android {
         applicationId "com.injector.app"
         minSdk 24
         targetSdk 34
-        versionCode 3
-        versionName "1.2-external"
+        versionCode 4
+        versionName "1.3-auto"
 
         externalNativeBuild {
             cmake {
@@ -23,12 +23,8 @@ android {
     }
 
     buildTypes {
-        release {
-            minifyEnabled false
-        }
-        debug {
-            minifyEnabled false
-        }
+        release { minifyEnabled false }
+        debug { minifyEnabled false }
     }
 
     externalNativeBuild {
@@ -43,9 +39,7 @@ android {
         targetCompatibility JavaVersion.VERSION_1_8
     }
 
-    kotlinOptions {
-        jvmTarget = '1.8'
-    }
+    kotlinOptions { jvmTarget = '1.8' }
 }
 
 configurations.all {
