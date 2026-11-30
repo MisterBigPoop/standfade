@@ -1,12 +1,10 @@
 // language: C++, file: trainer.cpp, target: Android ARM64 bionic, NDK clang via CMake
-// *external memory reader для com.b3bl1.standfade.*
-// *реальные оффсеты из дампа + script.json. читает через /proc/pid/mem.*
-
 #include <jni.h>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <string>
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
