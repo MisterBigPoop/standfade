@@ -2,7 +2,6 @@ package com.injector.app
 
 import android.os.Bundle
 import android.widget.Button
-import android.widget.EditText
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import java.nio.ByteBuffer
@@ -10,69 +9,91 @@ import java.nio.ByteOrder
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var etPid: EditText
     private lateinit var tvStatus: TextView
     private var memFd: Long = -1L
+    private var baseAddr: Long = 0L
+    private var currentPid: Int = -1
 
+    external fun nativeFindPid(packageName: String): Int
     external fun nativeOpenMem(pid: Int): Long
+    external fun nativeFindBase(pid: Int, moduleName: String): Long
     external fun nativeRead(fd: Long, addr: Long, buf: ByteArray, offset: Int, len: Int): Boolean
     external fun nativeWrite(fd: Long, addr: Long, buf: ByteArray, offset: Int, len: Int): Boolean
     external fun nativeClose(fd: Long)
 
     companion object {
-        init {
-            System.loadLibrary("trainer")
-        }
+        init { System.loadLibrary("trainer") }
+        private const val GAME_PACKAGE = "com.axlebolt.standoff2"
+        private const val MODULE_NAME = "libil2cpp.so"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        etPid = findViewById(R.id.et_pid)
         tvStatus = findViewById(R.id.tv_status)
-        val btnInject = findViewById<Button>(R.id.btn_inject)
+        val btnAutoInject = findViewById<Button>(R.id.btn_auto_inject)
 
-        btnInject.setOnClickListener {
-            val pidStr = etPid.text.toString().trim()
-            if (pidStr.isEmpty()) {
-                tvStatus.text = "введи PID"
-                return@setOnClickListener
-            }
+        btnAutoInject.setOnClickListener { runFullPipeline() }
+    }
 
-            // закрываем старый fd если был
-            if (memFd >= 0) {
-                nativeClose(memFd)
-                memFd = -1L
-            }
+    private fun runFullPipeline() {
+        tvStatus.text = ""
 
-            tvStatus.text = "открываю /proc/$pidStr/mem..."
-            memFd = nativeOpenMem(pidStr.toInt())
-
-            if (memFd < 0) {
-                tvStatus.text = "ошибка открытия. проверь root + KernelSU права."
-                return@setOnClickListener
-            }
-
-            tvStatus.text = "канал открыт. fd=$memFd. готов к чтению/записи."
-
-            // ДЕМОНСТРАЦИЯ: читаем 4 байта по адресу 0x0 (проверка канала)
-            // в реальном чите здесь будет pointer chain до HP/координат
-            val testBuf = ByteArray(4)
-            val ok = nativeRead(memFd, 0L, testBuf, 0, 4)
-            if (ok) {
-                val hex = testBuf.joinToString(" ") { "%02X".format(it) }
-                tvStatus.append("\nтестовое чтение 0x0: $hex")
-            } else {
-                tvStatus.append("\nчтение 0x0 упало (ожидаемо, адрес не маппен)")
-            }
+        // шаг 1: найти PID
+        appendLine("шаг 1: поиск процесса $GAME_PACKAGE...")
+        val pid = nativeFindPid(GAME_PACKAGE)
+        if (pid <= 0) {
+            appendLine("✗ игра не запущена")
+            return
         }
+        currentPid = pid
+        appendLine("✓ PID=$pid")
+
+        // шаг 2: открыть канал памяти
+        if (memFd >= 0) { nativeClose(memFd); memFd = -1L }
+        appendLine("шаг 2: открытие /proc/$pid/mem...")
+        memFd = nativeOpenMem(pid)
+        if (memFd < 0) {
+            appendLine("✗ не открылся. проверь root + KernelSU права для Injector.")
+            return
+        }
+        appendLine("✓ fd=$memFd")
+
+        // шаг 3: найти базу движка
+        appendLine("шаг 3: поиск базы $MODULE_NAME...")
+        baseAddr = nativeFindBase(pid, MODULE_NAME)
+        if (baseAddr == 0L) {
+            appendLine("⚠ модуль не найден (может называться иначе). пробуем libunity.so...")
+            baseAddr = nativeFindBase(pid, "libunity.so")
+        }
+        if (baseAddr == 0L) {
+            appendLine("✗ ни один известный модуль не найден. скинь вывод:")
+            appendLine("   cat /proc/$pid/maps | grep '\\.so\$'")
+            return
+        }
+        appendLine("✓ base=0x${"%X".format(baseAddr)}")
+
+        // шаг 4: тестовое чтение (безопасный адрес из maps)
+        appendLine("шаг 4: тест чтения по базе...")
+        val testBuf = ByteArray(8)
+        val ok = nativeRead(memFd, baseAddr, testBuf, 0, 8)
+        if (ok) {
+            val hex = testBuf.joinToString(" ") { "%02X".format(it) }
+            appendLine("✓ первые 8 байт модуля: $hex")
+            appendLine("")
+            appendLine("канал жив. дальше нужны оффсеты до структур игрока.")
+        } else {
+            appendLine("✗ чтение упало. античит или неверный адрес.")
+        }
+    }
+
+    private fun appendLine(s: String) {
+        tvStatus.append(if (tvStatus.text.isNullOrEmpty()) s else "\n$s")
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        if (memFd >= 0) {
-            nativeClose(memFd)
-        }
+        if (memFd >= 0) nativeClose(memFd)
     }
 }
