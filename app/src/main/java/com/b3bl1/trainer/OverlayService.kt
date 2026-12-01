@@ -4,15 +4,16 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
-import android.os.Build
 import android.os.IBinder
 import android.view.*
-import android.widget.FrameLayout
 import androidx.core.app.NotificationCompat
 
 class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private var menu: FloatingMenu? = null
+
+    external fun nativeStart(s: Surface, w: Int, h: Int): Boolean
+    external fun nativeStop()
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -42,10 +43,7 @@ class OverlayService : Service() {
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) {
                 val d = resources.displayMetrics
-                (getActivity() as? MainActivity)  // no-op, just start via native
-                val act = MainActivity::class.java
-                // call nativeStart through the loaded lib
-                startNative(h.surface, d.widthPixels, d.heightPixels)
+                nativeStart(h.surface, d.widthPixels, d.heightPixels)
             }
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, i: Int) {}
             override fun surfaceDestroyed(h: SurfaceHolder) {}
@@ -54,19 +52,11 @@ class OverlayService : Service() {
         menu = FloatingMenu(this, wm).also { it.show() }
     }
 
-    private fun startNative(s: Surface, w: Int, h: Int) {
-        try {
-            val m = Class.forName("com.b3bl1.trainer.MainActivity")
-                .getMethod("nativeStart", Surface::class.java, Int::class.java, Int::class.java)
-            val inst = m.declaringClass.getDeclaredConstructor().newInstance()
-            m.invoke(inst, s, w, h)
-        } catch (e: Exception) { e.printStackTrace() }
-    }
-
     override fun onDestroy() {
-        try { Class.forName("com.b3bl1.trainer.MainActivity")
-            .getMethod("nativeStop").invoke(null) } catch (_: Exception) {}
+        try { nativeStop() } catch (_: Exception) {}
         menu?.hide()
         super.onDestroy()
     }
+
+    companion object { init { System.loadLibrary("trainer") } }
 }
