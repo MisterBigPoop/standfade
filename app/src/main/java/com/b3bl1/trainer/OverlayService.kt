@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.IBinder
+import android.util.Log
 import android.view.*
 import androidx.core.app.NotificationCompat
 
@@ -43,7 +44,12 @@ class OverlayService : Service() {
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) {
                 val d = resources.displayMetrics
-                nativeStart(h.surface, d.widthPixels, d.heightPixels)
+                try {
+                    val ok = nativeStart(h.surface, d.widthPixels, d.heightPixels)
+                    Log.i("SF", "nativeStart returned $ok")
+                } catch (e: Throwable) {
+                    Log.e("SF", "nativeStart crashed", e)
+                }
             }
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, i: Int) {}
             override fun surfaceDestroyed(h: SurfaceHolder) {}
