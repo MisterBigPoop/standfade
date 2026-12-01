@@ -20,6 +20,14 @@ class OverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        try {
+            System.loadLibrary("trainer")
+            Log.i("SF", "lib loaded")
+        } catch (e: Throwable) {
+            Log.e("SF", "lib load failed", e)
+            stopSelf()
+            return
+        }
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val ch = NotificationChannel("sf", "Trainer", NotificationManager.IMPORTANCE_LOW)
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
@@ -46,9 +54,9 @@ class OverlayService : Service() {
                 val d = resources.displayMetrics
                 try {
                     val ok = nativeStart(h.surface, d.widthPixels, d.heightPixels)
-                    Log.i("SF", "nativeStart returned $ok")
+                    Log.i("SF", "nativeStart=$ok")
                 } catch (e: Throwable) {
-                    Log.e("SF", "nativeStart crashed", e)
+                    Log.e("SF", "nativeStart crash", e)
                 }
             }
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, i: Int) {}
@@ -64,5 +72,5 @@ class OverlayService : Service() {
         super.onDestroy()
     }
 
-    companion object { init { System.loadLibrary("trainer") } }
+    companion object { init { /* removed - loaded in onCreate */ } }
 }
