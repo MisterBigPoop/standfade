@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <vector>
 #include <string>
+#include <array>
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -29,7 +30,7 @@
 
 // ─── offsets (per-build; logcat "SF" prints calibration candidates) ───
 namespace off {
-    constexpr uintptr_t PM_TYPEINFO   = 0x10995B0; // LazySingleton<PlayerManager>
+    constexpr uintptr_t PM_TYPEINFO   = 0x10995B0;
     constexpr uintptr_t CLASS_STATIC  = 0xB8;
     constexpr uintptr_t PM_DICT       = 0x20;
     constexpr uintptr_t PM_HASHSET    = 0x28;
@@ -79,7 +80,6 @@ public:
         char p[64]; snprintf(p, sizeof(p), "/proc/%d/mem", pid);
         direct = open(p, O_RDWR);
         if (direct >= 0) { LOGI("mem: direct"); return true; }
-        // spawn helper as root
         pid_t ch = fork();
         if (ch == 0) { execl("/system/bin/su", "su", "-c",
             "chmod 755 /data/data/com.b3bl1.trainer/files/memhelper && "
@@ -174,10 +174,10 @@ static void PollPlayers() {
     g_players.clear();
     if (!g_pm) return;
     uintptr_t hs = g_mem.Ptr(g_pm + off::PM_HASHSET);
-    uintptr_t list = g_mem.Ptr(hs + 0x10);            // Il2CppArray*
+    uintptr_t list = g_mem.Ptr(hs + 0x10);
     if (!list) { uintptr_t dict=g_mem.Ptr(g_pm+off::PM_DICT); list=g_mem.Ptr(dict+0x18); }
     if (!list) return;
-    int32_t cnt = g_mem.I32(list + 0x18);              // max_length
+    int32_t cnt = g_mem.I32(list + 0x18);
     uintptr_t data = g_mem.Ptr(list + 0x20);
     if (!data || cnt <= 0 || cnt > 64) return;
     for (int32_t i = 0; i < cnt; i++) {
@@ -192,8 +192,13 @@ static void PollPlayers() {
         p.pos = ReadWorld(g_mem.Ptr(ctrl+off::CTRL_TRANSFORM));
         uintptr_t bip = g_mem.Ptr(ctrl+off::CTRL_BIPED);
         if (bip) { p.skelOk=true;
+            static const uint32_t boneOff[] = {
+                0x18,0x20,0x28,0x30,0x38,0x40,0x48,0x50,
+                0x58,0x60,0x68,0x70,0x78,0x80,0x88,0x90,
+                0x98,0xA0,0xA8
+            };
             for (int b=0;b<19;b++) {
-                uintptr_t bt = g_mem.Ptr(bip + (&Head)[b]);
+                uintptr_t bt = g_mem.Ptr(bip + boneOff[b]);
                 if (bt) p.bones[b] = ReadWorld(bt); else p.skelOk=false;
             }
         }
@@ -206,19 +211,22 @@ struct Silent { bool armed=false; float sp=0, sy=0;
     std::chrono::steady_clock::time_point t; };
 static Silent g_sil;
 static void AimTick() {
-    if (!g_cfg.aim && !g_cfg.silent) return;
+    if (!g_cfg.aim.load() && !g_cfg.silent.load()) return;
     std::lock_guard<std::mutex> lk(g_gm);
     const Player* loc=nullptr; for (auto& p:g_players) if (p.local) { loc=&p; break; }
     if (!loc) return;
     uintptr_t pmc=g_mem.Ptr(loc->ctrl+off::CTRL_MAINCAM);
     uintptr_t cam=pmc?g_mem.Ptr(pmc+0x18):0; if (!cam) return;
     Mat4 view,proj; g_mem.Read(cam+off::CAM_VIEW,view,64); g_mem.Read(cam+off::CAM_PROJ,proj,64);
-    Vec3 cp = ReadWorld(g_mem.Ptr(cam+0x08)); // camera transform — verify in logcat
-    float best=g_cfg.fov, bx=0,by=0,bz=0; bool found=false;
+    float sw = g_mem.F32(cam+off::CAM_W);
+    float sh = g_mem.F32(cam+off::CAM_H);
+    if (sw < 100) sw = g_sw; if (sh < 100) sh = g_sh;
+    Vec3 cp = ReadWorld(g_mem.Ptr(cam+0x08));
+    float best=g_cfg.fov.load(), bx=0,by=0,bz=0; bool found=false;
     for (auto& p:g_players) {
-        if (p.local||!p.alive||p.team==loc->team) continue;
-        Vec3 hs; if (!p.skelOk||!W2S(view,proj,g_sw,g_sh,p.bones[Head],hs)) continue;
-        float d=std::hypot(hs.x-g_sw/2, hs.y-g_sh/2);
+        if (p.local||!p.alive) continue;
+        Vec3 hs; if (!p.skelOk||!W2S(view,proj,sw,sh,p.bones[Head],hs)) continue;
+        float d=std::hypot(hs.x-sw/2, hs.y-sh/2);
         if (d<best){best=d;bx=p.bones[Head].x;by=p.bones[Head].y;bz=p.bones[Head].z;found=true;}
     }
     if (!found) return;
@@ -226,7 +234,7 @@ static void AimTick() {
     float pitch=std::atan2(-dl.y,std::hypot(dl.x,dl.z))*57.29578f;
     float yaw=std::atan2(dl.z,dl.x)*57.29578f;
     uintptr_t ac=g_mem.Ptr(loc->ctrl+off::CTRL_AIM); if (!ac) return;
-    if (g_cfg.silent) {
+    if (g_cfg.silent.load()) {
         auto now=std::chrono::steady_clock::now();
         if (!g_sil.armed){ g_sil.sp=g_mem.F32(ac+off::AIM_PITCH); g_sil.sy=g_mem.F32(ac+off::AIM_YAW);
             g_sil.armed=true; g_sil.t=now;
@@ -235,7 +243,7 @@ static void AimTick() {
             g_mem.Write(ac+off::AIM_PITCH,&g_sil.sp,4); g_mem.Write(ac+off::AIM_YAW,&g_sil.sy,4);
             g_sil.armed=false; }
     } else {
-        float s=g_cfg.smooth;
+        float s=g_cfg.smooth.load();
         float cp2=g_mem.F32(ac+off::AIM_PITCH), cy2=g_mem.F32(ac+off::AIM_YAW);
         float np=cp2+(pitch-cp2)*(1-s), ny=cy2+(yaw-cy2)*(1-s);
         g_mem.Write(ac+off::AIM_PITCH,&np,4); g_mem.Write(ac+off::AIM_YAW,&ny,4);
@@ -261,7 +269,6 @@ static void DrawLines(){
     glBufferData(GL_ARRAY_BUFFER, g_verts.size()*4, g_verts.data(), GL_DYNAMIC_DRAW);
     glEnableVertexAttribArray(g_ov.locA);
     glVertexAttribPointer(g_ov.locA,2,GL_FLOAT,GL_FALSE,0,0);
-    // batch by color groups of 2 verts
     for (size_t i=0;i<g_cols.size();i++)
         { glUniform4fv(g_ov.locC,1,g_cols[i].data());
           glDrawArrays(GL_LINES,(GLint)i*2,2); }
@@ -274,7 +281,7 @@ static void RenderLoop(){
     while(g_run){
         glClearColor(0,0,0,0); glClear(GL_COLOR_BUFFER_BIT);
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-        if (g_cfg.esp) {
+        if (g_cfg.esp.load()) {
             std::lock_guard<std::mutex> lk(g_gm);
             const Player* loc=nullptr; for(auto&p:g_players) if(p.local){loc=&p;break;}
             for (auto& p:g_players){
@@ -283,12 +290,15 @@ static void RenderLoop(){
                 uintptr_t pmc=g_mem.Ptr(p.ctrl+off::CTRL_MAINCAM);
                 uintptr_t cam=pmc?g_mem.Ptr(pmc+0x18):0; if(!cam) continue;
                 Mat4 view,proj; g_mem.Read(cam+off::CAM_VIEW,view,64); g_mem.Read(cam+off::CAM_PROJ,proj,64);
+                float sw = g_mem.F32(cam+off::CAM_W);
+                float sh = g_mem.F32(cam+off::CAM_H);
+                if (sw < 100) sw = g_sw; if (sh < 100) sh = g_sh;
                 if (p.skelOk) for (auto& c:kConn){
-                    Vec3 a,b; if(!W2S(view,proj,g_sw,g_sh,p.bones[c[0]],a)) continue;
-                    if(!W2S(view,proj,g_sw,g_sh,p.bones[c[1]],b)) continue;
+                    Vec3 a,b; if(!W2S(view,proj,sw,sh,p.bones[c[0]],a)) continue;
+                    if(!W2S(view,proj,sw,sh,p.bones[c[1]],b)) continue;
                     Line(a.x,a.y,b.x,b.y,1.f,0.f,0.f,1.f);
                 }
-                Vec3 head; if (W2S(view,proj,g_sw,g_sh,p.bones[Head],head)){
+                Vec3 head; if (W2S(view,proj,sw,sh,p.bones[Head],head)){
                     float h=60.f, r=p.hp/(p.maxhp>0?p.maxhp:1);
                     Line(head.x-10,head.y,head.x-10,head.y+h,1,1,1,1);
                     Line(head.x-10,head.y+h*(1-r),head.x-10,head.y+h,0,1,0,1);
