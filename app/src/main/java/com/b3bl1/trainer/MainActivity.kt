@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import android.widget.Button
 import androidx.appcompat.app.AppCompatActivity
 
@@ -17,7 +18,12 @@ class MainActivity : AppCompatActivity() {
                     Uri.parse("package:$packageName")))
                 return@setOnClickListener
             }
-            startService(Intent(this, OverlayService::class.java))
+            try {
+                startService(Intent(this, OverlayService::class.java))
+                Log.i("SF", "service started")
+            } catch (e: Throwable) {
+                Log.e("SF", "startService failed", e)
+            }
             finish()
         }
     }
