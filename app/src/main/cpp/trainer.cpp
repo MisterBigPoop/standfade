@@ -25,6 +25,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SF", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "SF", __VA_ARGS__)
@@ -78,23 +79,34 @@ public:
     bool Attach(int pid) {
         char p[64]; snprintf(p, sizeof(p), "/proc/%d/mem", pid);
         direct = open(p, O_RDWR);
-        if (direct >= 0) { LOGI("mem: direct"); return true; }
+        if (direct >= 0) { LOGI("mem: direct OK pid=%d", pid); return true; }
+        LOGE("mem: direct failed pid=%d errno=%d — trying su helper", pid, errno);
         pid_t ch = fork();
-        if (ch == 0) { execl("/system/bin/su", "su", "-c",
-            "chmod 755 /data/data/com.b3bl1.trainer/files/memhelper && "
-            "/data/data/com.b3bl1.trainer/files/memhelper", nullptr); _exit(1); }
-        if (ch > 0) usleep(300000);
+        if (ch == 0) {
+            execl("/system/bin/su", "su", "-c",
+                "chmod 755 /data/data/com.b3bl1.trainer/files/memhelper && "
+                "/data/data/com.b3bl1.trainer/files/memhelper " + std::to_string(pid), nullptr);
+            _exit(1);
+        }
+        if (ch > 0) {
+            LOGI("mem: helper spawned pid=%d", ch);
+            usleep(500000);
+        }
         sock = socket(AF_UNIX, SOCK_STREAM, 0);
         sockaddr_un a{}; a.sun_family = AF_UNIX;
         strcpy(a.sun_path+1, "sfmem");
         socklen_t l = offsetof(sockaddr_un, sun_path)+1+5;
-        for (int i=0;i<10 && connect(sock,(sockaddr*)&a,l)<0;i++) usleep(200000);
-        LOGI("mem: helper %d", sock>=0);
+        for (int i=0;i<10 && connect(sock,(sockaddr*)&a,l)<0;i++) {
+            LOGI("mem: helper connect attempt %d", i);
+            usleep(200000);
+        }
+        LOGI("mem: helper %s (fd=%d)", sock>=0?"OK":"FAILED", sock);
         return sock >= 0;
     }
     bool Read(uintptr_t addr, void* buf, size_t n) {
         std::lock_guard<std::mutex> lk(mtx);
         if (direct >= 0) return pread(direct, buf, n, addr) == (ssize_t)n;
+        if (sock < 0) return false;
         struct { uint8_t op; uint64_t a; uint32_t s; } __attribute__((packed)) r{0,addr,(uint32_t)n};
         if (send(sock,&r,sizeof(r),MSG_NOSIGNAL)!=sizeof(r)) return false;
         return recv(sock,buf,n,MSG_WAITALL)==(ssize_t)n;
@@ -102,6 +114,7 @@ public:
     bool Write(uintptr_t addr, const void* buf, size_t n) {
         std::lock_guard<std::mutex> lk(mtx);
         if (direct >= 0) return pwrite(direct, buf, n, addr) == (ssize_t)n;
+        if (sock < 0) return false;
         struct { uint8_t op; uint64_t a; uint32_t s; } __attribute__((packed)) r{1,addr,(uint32_t)n};
         if (send(sock,&r,sizeof(r),MSG_NOSIGNAL)!=sizeof(r)) return false;
         if (send(sock,buf,n,MSG_NOSIGNAL)!=(ssize_t)n) return false;
@@ -129,26 +142,37 @@ struct Cfg { std::atomic<bool> esp{true}, aim{false}, silent{false};
 static Cfg g_cfg;
 
 static int FindGamePid() {
-    DIR* d = opendir("/proc"); dirent* e;
+    DIR* d = opendir("/proc"); if (!d) return 0;
+    dirent* e;
     while ((e = readdir(d))) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
         char p[64]; snprintf(p,sizeof(p),"/proc/%s/cmdline",e->d_name);
         FILE* f = fopen(p,"r"); if (!f) continue;
-        char buf[256]={}; fread(buf,1,255,f); fclose(f);
-        if (strstr(buf,"com.b3bl1.standfade")) { int pid=atoi(e->d_name); closedir(d); return pid; }
+        char buf[256]={}; size_t n = fread(buf,1,255,f); fclose(f);
+        buf[n] = 0;
+        if (strstr(buf,"com.b3bl1.standfade")) { int pid=atoi(e->d_name); closedir(d); LOGI("game pid=%d", pid); return pid; }
     }
-    closedir(d); return 0;
+    closedir(d); LOGE("game not found"); return 0;
 }
+
 static uintptr_t FindLibBase(int pid, const char* name) {
     char p[64]; snprintf(p,sizeof(p),"/proc/%d/maps",pid);
     FILE* f = fopen(p,"r"); if (!f) return 0;
     char line[512]; uintptr_t base=0;
-    while (fgets(line,sizeof(line),f))
-        if (strstr(line,name) && strstr(line,"r-xp")) { sscanf(line,"%lx",&base); break; }
-    fclose(f); return base;
+    while (fgets(line,sizeof(line),f)) {
+        if (strstr(line,name) && strstr(line,"r-xp")) {
+            sscanf(line,"%lx",&base);
+            LOGI("lib %s base=%lx", name, base);
+            break;
+        }
+    }
+    fclose(f);
+    if (base == 0) LOGE("lib %s NOT FOUND in maps", name);
+    return base;
 }
 
 static Vec3 ReadWorld(uintptr_t tf) {
+    if (!tf) return {};
     uintptr_t it = g_mem.Ptr(tf + off::TF_CACHED); if (!it) return {};
     uintptr_t data = g_mem.Ptr(it + off::TF_DATA); if (!data) return {};
     uint32_t idx = (uint32_t)(g_mem.Ptr(it + off::TF_INDEX) & 0xFFFFFFFF);
@@ -156,6 +180,7 @@ static Vec3 ReadWorld(uintptr_t tf) {
     Vec4 v{}; g_mem.Read(ent + (uintptr_t)idx*off::ENTRY_SIZE, &v, 16);
     return {v.x, v.y, v.z};
 }
+
 static bool W2S(const Mat4& v, const Mat4& p, float w, float h, const Vec3& wp, Vec3& o) {
     float x = v[0]*wp.x+v[1]*wp.y+v[2]*wp.z+v[3];
     float y = v[4]*wp.x+v[5]*wp.y+v[6]*wp.z+v[7];
@@ -169,13 +194,15 @@ static bool W2S(const Mat4& v, const Mat4& p, float w, float h, const Vec3& wp, 
 static void PollPlayers() {
     std::lock_guard<std::mutex> lk(g_gm);
     g_players.clear();
-    if (!g_pm) return;
+    if (!g_pm) { LOGE("PollPlayers: g_pm is 0"); return; }
     uintptr_t hs = g_mem.Ptr(g_pm + off::PM_HASHSET);
-    uintptr_t list = g_mem.Ptr(hs + 0x10);
-    if (!list) { uintptr_t dict=g_mem.Ptr(g_pm+off::PM_DICT); list=g_mem.Ptr(dict+0x18); }
-    if (!list) return;
+    LOGI("PollPlayers: hs=%lx", hs);
+    uintptr_t list = hs ? g_mem.Ptr(hs + 0x10) : 0;
+    if (!list) { uintptr_t dict=g_mem.Ptr(g_pm+off::PM_DICT); list=dict?g_mem.Ptr(dict+0x18):0; }
+    if (!list) { LOGE("PollPlayers: list is 0"); return; }
     int32_t cnt = g_mem.I32(list + 0x18);
     uintptr_t data = g_mem.Ptr(list + 0x20);
+    LOGI("PollPlayers: cnt=%d data=%lx", cnt, data);
     if (!data || cnt <= 0 || cnt > 64) return;
     for (int32_t i = 0; i < cnt; i++) {
         uintptr_t ctrl = g_mem.Ptr(data + i*8);
@@ -196,6 +223,7 @@ static void PollPlayers() {
         }
         g_players.push_back(p);
     }
+    LOGI("PollPlayers: %zu players", g_players.size());
 }
 
 struct Silent { bool armed=false; float sp=0, sy=0;
@@ -300,25 +328,38 @@ static std::thread g_logic, g_render;
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_b3bl1_trainer_OverlayService_nativeStart(JNIEnv* env, jobject, jobject surface,
                                                 jint sw, jint sh){
+    LOGI("nativeStart: sw=%d sh=%d", sw, sh);
+    signal(SIGSEGV, SIG_DFL);
     int pid = FindGamePid();
     if (!pid) { LOGE("game not running"); return JNI_FALSE; }
-    if (!g_mem.Attach(pid)) return JNI_FALSE;
+    LOGI("step1: pid found");
+    if (!g_mem.Attach(pid)) { LOGE("mem attach failed"); return JNI_FALSE; }
+    LOGI("step2: mem attached");
     g_il2cpp = FindLibBase(pid, "libil2cpp.so");
-    if (!g_il2cpp) return JNI_FALSE;
+    if (!g_il2cpp) { LOGE("libil2cpp not found"); return JNI_FALSE; }
+    LOGI("step3: il2cpp=%lx", g_il2cpp);
     g_pm = g_mem.Ptr(g_il2cpp + off::PM_TYPEINFO + off::CLASS_STATIC);
-    LOGI("il2cpp=%lx pm=%lx", g_il2cpp, g_pm);
+    LOGI("step4: pm=%lx", g_pm);
+    if (!g_pm) { LOGE("pm is 0"); return JNI_FALSE; }
     g_sw = sw; g_sh = sh;
 
     g_ov.win = ANativeWindow_fromSurface(env, surface);
+    if (!g_ov.win) { LOGE("window from surface failed"); return JNI_FALSE; }
     g_ov.dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    eglInitialize(g_ov.dpy, nullptr, nullptr);
+    if (g_ov.dpy == EGL_NO_DISPLAY) { LOGE("eglGetDisplay failed"); return JNI_FALSE; }
+    if (!eglInitialize(g_ov.dpy, nullptr, nullptr)) { LOGE("eglInitialize failed"); return JNI_FALSE; }
     EGLint at[]={EGL_SURFACE_TYPE,EGL_WINDOW_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES2_BIT,
                  EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_NONE};
-    EGLConfig cfg; int n; eglChooseConfig(g_ov.dpy,at,&cfg,1,&n);
+    EGLConfig cfg; int n;
+    if (!eglChooseConfig(g_ov.dpy,at,&cfg,1,&n) || n==0) { LOGE("eglChooseConfig failed"); return JNI_FALSE; }
     EGLint ca[]={EGL_CONTEXT_CLIENT_VERSION,2,EGL_NONE};
     g_ov.ctx=eglCreateContext(g_ov.dpy,cfg,EGL_NO_CONTEXT,ca);
+    if (g_ov.ctx == EGL_NO_CONTEXT) { LOGE("eglCreateContext failed"); return JNI_FALSE; }
     g_ov.srf=eglCreateWindowSurface(g_ov.dpy,cfg,g_ov.win,nullptr);
-    eglMakeCurrent(g_ov.dpy,g_ov.srf,g_ov.srf,g_ov.ctx);
+    if (g_ov.srf == EGL_NO_SURFACE) { LOGE("eglCreateWindowSurface failed"); return JNI_FALSE; }
+    if (!eglMakeCurrent(g_ov.dpy,g_ov.srf,g_ov.srf,g_ov.ctx)) { LOGE("eglMakeCurrent failed"); return JNI_FALSE; }
+    LOGI("step5: EGL ready");
+
     GLuint vs=glCreateShader(GL_VERTEX_SHADER), fs=glCreateShader(GL_FRAGMENT_SHADER);
     glShaderSource(vs,1,&VS,nullptr); glCompileShader(vs);
     glShaderSource(fs,1,&FS,nullptr); glCompileShader(fs);
@@ -328,9 +369,11 @@ Java_com_b3bl1_trainer_OverlayService_nativeStart(JNIEnv* env, jobject, jobject 
     g_ov.locS=glGetUniformLocation(g_ov.prog,"s");
     g_ov.locC=glGetUniformLocation(g_ov.prog,"c");
     glGenBuffers(1,&g_ov.vbo);
+    LOGI("step6: shaders linked");
 
     g_run.store(true);
     g_logic=std::thread(LogicLoop); g_render=std::thread(RenderLoop);
+    LOGI("nativeStart: OK");
     return JNI_TRUE;
 }
 
