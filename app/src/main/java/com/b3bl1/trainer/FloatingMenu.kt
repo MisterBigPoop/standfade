@@ -5,7 +5,7 @@ import android.graphics.PixelFormat
 import android.view.*
 import android.widget.*
 
-class FloatingMenu(ctx: Context, private val wm: WindowManager) {
+class FloatingMenu(private val ctx: Context, private val wm: WindowManager) {
     private var view: View? = null
     private var lp: WindowManager.LayoutParams? = null
 
